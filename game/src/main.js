@@ -29,12 +29,16 @@ function view() {
   canvas.width = width;
   canvas.height = height;
   const scale = Math.min(width / WORLD.width, height / WORLD.height);
+  const spareY = height - WORLD.height * scale;
+  // Portrait: push the world down so the HUD stack fits above it, and leave
+  // a strip below it for the star chart, above the touch buttons.
+  const portrait = height > width * 1.05;
   return {
     width,
     height,
     scale,
     ox: (width - WORLD.width * scale) / 2,
-    oy: (height - WORLD.height * scale) / 2,
+    oy: portrait ? spareY * 0.58 : spareY / 2,
     time,
     touch: input.showButtons(),
   };

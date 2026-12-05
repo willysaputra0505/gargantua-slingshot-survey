@@ -1,7 +1,7 @@
 // GARGANTUA world: the whole game state and its rules. One clear job: simulation.
 // Pure logic — no DOM, no canvas, no sound — so the same step runs in the browser
 // and in a headless test. A fixed STEP keeps staged screenshots deterministic.
-import { WORLD, SHIP, PLANETS, ASTEROIDS, STARS } from './config.js';
+import { WORLD, SHIP, PLANETS, ASTEROIDS, STARS, ASSIST } from './config.js';
 import { mulberry32, range } from './random.js';
 
 export const STEP = 1 / 60;
@@ -89,6 +89,17 @@ export function createWorld(seed) {
     scanTarget: null,
     alarmIn: 0,
     trail: [],
+    // Visible flight record: ice mined, and gravity assists flown.
+    iceMined: 0,
+    iceFuel: 0,
+    assists: 0,
+    bestAssist: 0,
+    assist: 0,
+    speed: 0,
+    inBand: false,
+    assistEntry: 0,
+    assistPeak: 0,
+    assistCounted: false,
   };
   addLog(state, 'Survey ship KESTREL launched. Six worlds orbit the hole.');
   addLog(state, 'Scan each world. Mine ice asteroids for fuel.');
@@ -214,6 +225,31 @@ export function stepWorld(state, input, dt) {
   ship.x += ship.vx * dt;
   ship.y += ship.vy * dt;
 
+  // Flight record: speed now, and the gravity assist — the speed the hole
+  // itself adds while the ship crosses its band. One assist per pass.
+  const speedNow = Math.hypot(ship.vx, ship.vy);
+  state.speed = Math.round(speedNow);
+  const dNow = Math.hypot(WORLD.holeX - ship.x, WORLD.holeY - ship.y);
+  if (dNow < ASSIST.band) {
+    if (!state.inBand) {
+      state.inBand = true;
+      state.assistEntry = speedNow;
+      state.assistPeak = speedNow;
+      state.assistCounted = false;
+    }
+    if (speedNow > state.assistPeak) state.assistPeak = speedNow;
+    const gain = Math.round(state.assistPeak - state.assistEntry);
+    state.assist = gain >= ASSIST.minGain ? gain : 0;
+    if (gain >= ASSIST.minGain && !state.assistCounted) {
+      state.assistCounted = true;
+      state.assists += 1;
+    }
+    if (gain > state.bestAssist) state.bestAssist = gain;
+  } else {
+    state.inBand = false;
+    state.assist = 0;
+  }
+
   // Soft bounce off the map edge.
   if (ship.x < 16) { ship.x = 16; ship.vx = Math.abs(ship.vx) * 0.5; }
   if (ship.x > WORLD.width - 16) { ship.x = WORLD.width - 16; ship.vx = -Math.abs(ship.vx) * 0.5; }
@@ -275,6 +311,8 @@ export function stepWorld(state, input, dt) {
       near.rock.mined = true;
       near.rock.respawnIn = ASTEROIDS.respawnSeconds;
       ship.fuel = Math.min(SHIP.fuelMax, ship.fuel + SHIP.mineFuel);
+      state.iceMined += 1;
+      state.iceFuel += SHIP.mineFuel;
       addLog(state, `Mined ice asteroid. Fuel +${SHIP.mineFuel}.`);
       events.push(EVENT_MINE);
     }
@@ -318,7 +356,7 @@ export function stepWorld(state, input, dt) {
   }
 
   // The horizon alarm: close to the hole, the ship screams.
-  if (dHole < 135) {
+  if (dHole < 155) {
     state.alarmIn -= dt;
     if (state.alarmIn <= 0) {
       state.alarmIn = 1;

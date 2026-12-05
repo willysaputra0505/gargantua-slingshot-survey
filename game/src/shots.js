@@ -10,7 +10,7 @@ import {
 } from './world.js';
 
 const START_SECONDS = 5;
-const PLAY_SECONDS = 90;
+const PLAY_SECONDS = 300;
 const SURVEY_LIMIT_SECONDS = 600;
 
 // Steer toward a goal point at a chosen speed, by desired velocity.
@@ -39,7 +39,7 @@ function routeAroundHole(state, gx, gy) {
   t = Math.max(0, Math.min(1, t));
   const cx = sx + dx * t;
   const cy = sy + dy * t;
-  if (Math.hypot(hx - cx, hy - cy) >= 130) return null;
+  if (Math.hypot(hx - cx, hy - cy) >= 150) return null;
   const shipAngle = Math.atan2(sy - hy, sx - hx);
   const goalAngle = Math.atan2(gy - hy, gx - hx);
   let diff = goalAngle - shipAngle;
@@ -62,23 +62,23 @@ function autopilot(state) {
   let ty = 0;
 
   // Flee the hole first: inside 150 the pull starts to beat the engine, and
-  // the closer the ship gets the harder it must burn to get out. Inside 130
+  // the closer the ship gets the harder it must burn to get out. Inside 150
   // there is no other business: burn out, full thrust, nothing else.
-  if (dHole < 130) {
+  if (dHole < 150) {
     const ax = (ship.x - WORLD.holeX) / Math.max(1, dHole);
     const ay = (ship.y - WORLD.holeY) / Math.max(1, dHole);
     return { thrustX: ax * 2, thrustY: ay * 2, scan: false, mine: false };
   }
-  if (dHole < 150) {
+  if (dHole < 175) {
     const ax = (ship.x - WORLD.holeX) / Math.max(1, dHole);
     const ay = (ship.y - WORLD.holeY) / Math.max(1, dHole);
-    const strength = 1 + (150 - dHole) / 40;
+    const strength = 1 + (175 - dHole) / 40;
     tx = ax * strength;
     ty = ay * strength;
   }
 
   // Near the hole the ship flies slow: speed is what kills, not the pull.
-  const nearHole = dHole < 220;
+  const nearHole = dHole < 240;
   const capSpeed = (speed) => (nearHole ? Math.min(speed, 140) : speed);
 
   // Low on fuel: go mine the nearest ice rock — before chasing anything else.
@@ -143,9 +143,15 @@ export function stageShot(name, world) {
   for (let i = 0; i < limit / STEP; i += 1) {
     stepWorld(world, autopilot(world), STEP);
     if (world.screen !== SCREEN_PLAY) break;
-    // The cover wants a mid-survey frame: three worlds charted, three to go,
-    // the ship locked on the next one — not a finished survey.
-    if (name === 'play' && scannedCount(world) >= 3) break;
+    if (name === 'play') {
+      const n = scannedCount(world);
+      // The cover wants a mid-survey frame with the ship ON the beam beside
+      // the disk: three worlds charted, the ship locked on the next one, and
+      // the hole close behind it — not a finished survey, not an empty map.
+      // Wait for that frame; fall back to any 3-charted frame after 150 s.
+      if (n >= 3 && world.scanTarget && distanceToHole(world) < 330) break;
+      if (n >= 3 && i * STEP > 150) break;
+    }
   }
   return { screen: world.screen };
 }
