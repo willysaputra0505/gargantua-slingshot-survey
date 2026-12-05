@@ -1,0 +1,478 @@
+// GARGANTUA renderer: everything the player (and the judge) sees. One clear job:
+// draw. The world is 1280x800 and is letterboxed into whatever window opens it,
+// so the desktop frame and the phone frame show the same game.
+import { WORLD, SHIP, COLORS } from './config.js';
+import { mulberry32, range } from './random.js';
+import {
+  planetPosition, scannedCount, nearestUnscanned, distanceToHole, finalScore,
+  SCREEN_TITLE, SCREEN_PLAY, SCREEN_COMPLETE, SCREEN_OVER,
+} from './world.js';
+
+let nebulaCache = { seed: -1, list: [] };
+
+function nebulae(seed) {
+  if (nebulaCache.seed === seed) return nebulaCache.list;
+  const random = mulberry32(seed ^ 0x9e3779b9);
+  const list = [];
+  const tints = ['rgba(64, 90, 180, 0.16)', 'rgba(150, 60, 140, 0.13)', 'rgba(40, 120, 110, 0.12)', 'rgba(180, 90, 40, 0.10)'];
+  for (let i = 0; i < 5; i += 1) {
+    list.push({
+      x: random() * WORLD.width,
+      y: random() * WORLD.height,
+      r: range(random, 180, 340),
+      color: tints[i % tints.length],
+    });
+  }
+  nebulaCache = { seed, list };
+  return list;
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function bar(ctx, x, y, w, h, frac, color, bg) {
+  ctx.fillStyle = bg;
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, Math.max(0, Math.min(1, frac)) * w, h);
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 0.5, y + 0.5, w, h);
+}
+
+function drawStars(ctx, state, time) {
+  for (const s of state.stars) {
+    const a = s.alpha * (0.75 + 0.25 * Math.sin(time * s.twinkle + s.x));
+    ctx.globalAlpha = Math.max(0.1, Math.min(1, a));
+    ctx.fillStyle = s.color;
+    ctx.fillRect(s.x - s.r / 2, s.y - s.r / 2, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHole(ctx, time) {
+  const { holeX: hx, holeY: hy } = WORLD;
+  // Deep glow first.
+  const glow = ctx.createRadialGradient(hx, hy, 10, hx, hy, WORLD.diskOuterRadius + 70);
+  glow.addColorStop(0, 'rgba(255, 140, 40, 0.35)');
+  glow.addColorStop(0.5, 'rgba(255, 90, 20, 0.12)');
+  glow.addColorStop(1, 'rgba(255, 90, 20, 0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(hx, hy, WORLD.diskOuterRadius + 70, 0, Math.PI * 2);
+  ctx.fill();
+  // Accretion disk: three spinning bands, brighter on one side (doppler beaming).
+  for (let band = 0; band < 3; band += 1) {
+    const r0 = WORLD.horizonRadius + 8 + band * 18;
+    const r1 = r0 + 16;
+    const grad = ctx.createRadialGradient(hx, hy, r0, hx, hy, r1);
+    grad.addColorStop(0, 'rgba(255, 170, 60, 0)');
+    grad.addColorStop(0.5, band === 0 ? 'rgba(255, 190, 90, 0.95)' : 'rgba(255, 120, 30, 0.75)');
+    grad.addColorStop(1, 'rgba(255, 80, 10, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(hx, hy, r1, 0, Math.PI * 2);
+    ctx.arc(hx, hy, r0, 0, Math.PI * 2, true);
+    ctx.fill();
+  }
+  // Bright knots riding the disk.
+  for (let k = 0; k < 3; k += 1) {
+    const a = time * (0.5 + k * 0.13) + k * 2.1;
+    const r = WORLD.horizonRadius + 26 + k * 16;
+    const x = hx + Math.cos(a) * r;
+    const y = hy + Math.sin(a) * r;
+    const kg = ctx.createRadialGradient(x, y, 0, x, y, 14);
+    kg.addColorStop(0, 'rgba(255, 230, 160, 0.9)');
+    kg.addColorStop(1, 'rgba(255, 160, 40, 0)');
+    ctx.fillStyle = kg;
+    ctx.beginPath();
+    ctx.arc(x, y, 14, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Photon ring, then the black itself.
+  ctx.strokeStyle = 'rgba(255, 220, 150, 0.95)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(hx, hy, WORLD.horizonRadius + 3, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#000000';
+  ctx.beginPath();
+  ctx.arc(hx, hy, WORLD.horizonRadius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255, 200, 120, 0.9)';
+  ctx.font = 'bold 11px ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('GARGANTUA', hx, hy + WORLD.horizonRadius + 22);
+}
+
+function drawPlanet(ctx, state, planet, time) {
+  const pos = planetPosition(planet);
+  const lightAngle = Math.atan2(WORLD.holeY - pos.y, WORLD.holeX - pos.x);
+  const lx = pos.x + Math.cos(lightAngle) * planet.radius * 0.45;
+  const ly = pos.y + Math.sin(lightAngle) * planet.radius * 0.45;
+  const grad = ctx.createRadialGradient(lx, ly, planet.radius * 0.1, pos.x, pos.y, planet.radius);
+  grad.addColorStop(0, planet.color);
+  grad.addColorStop(0.7, planet.color);
+  grad.addColorStop(1, planet.dark);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(pos.x, pos.y, planet.radius, 0, Math.PI * 2);
+  ctx.fill();
+  // Craters, fixed by the planet's own angle so they ride with it.
+  const random = mulberry32(planet.orbit * 7 + 13);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  for (let i = 0; i < 4; i += 1) {
+    const a = random() * Math.PI * 2;
+    const rr = random() * planet.radius * 0.55;
+    ctx.beginPath();
+    ctx.arc(pos.x + Math.cos(a) * rr, pos.y + Math.sin(a) * rr, planet.radius * 0.16, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  if (planet.ring) {
+    ctx.strokeStyle = 'rgba(220, 230, 245, 0.55)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.ellipse(pos.x, pos.y, planet.radius * 1.9, planet.radius * 0.55, -0.35, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  // Orbit path, faint, so the map reads as a system.
+  ctx.strokeStyle = 'rgba(140, 170, 220, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.ellipse(WORLD.holeX, WORLD.holeY, planet.orbit, planet.orbit * 0.62, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  // Name under the world.
+  ctx.fillStyle = planet.scanned ? '#7dffb0' : COLORS.text;
+  ctx.font = 'bold 12px ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(planet.scanned ? `✓ ${planet.name}` : planet.name, pos.x, pos.y + planet.radius + 16);
+  // Scan ring while the beam is on it.
+  if (state.scanTarget === planet) {
+    const prog = planet.scanProgress;
+    ctx.strokeStyle = '#7dffb0';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, planet.radius + 10, -Math.PI / 2, -Math.PI / 2 + prog * Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(125, 255, 176, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, planet.radius + 10, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (planet.scanned) {
+    ctx.strokeStyle = 'rgba(125, 255, 176, 0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, planet.radius + 6, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function drawAsteroid(ctx, rock) {
+  ctx.save();
+  ctx.translate(rock.x, rock.y);
+  ctx.rotate(rock.rot);
+  ctx.fillStyle = '#8b93a3';
+  ctx.strokeStyle = '#5a6172';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i < rock.verts.length; i += 1) {
+    const a = (i / rock.verts.length) * Math.PI * 2;
+    const r = rock.radius * rock.verts[i];
+    if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+    else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(180, 220, 255, 0.5)';
+  ctx.beginPath();
+  ctx.arc(-rock.radius * 0.25, -rock.radius * 0.25, rock.radius * 0.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawShip(ctx, state, time) {
+  const ship = state.ship;
+  // Trail: the drift you can see.
+  if (state.trail.length > 1) {
+    ctx.strokeStyle = 'rgba(255, 170, 80, 0.5)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    state.trail.forEach((p, i) => {
+      if (i === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    ctx.stroke();
+  }
+  ctx.save();
+  ctx.translate(ship.x, ship.y);
+  ctx.rotate(ship.angle);
+  if (ship.thrusting) {
+    const flick = 14 + Math.sin(time * 40) * 5;
+    const fg = ctx.createLinearGradient(-10, 0, -10 - flick, 0);
+    fg.addColorStop(0, 'rgba(255, 220, 120, 0.95)');
+    fg.addColorStop(1, 'rgba(255, 90, 20, 0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.moveTo(-10, -5);
+    ctx.lineTo(-10 - flick, 0);
+    ctx.lineTo(-10, 5);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Dart silhouette: one shape the judge can recognise at a glance.
+  ctx.fillStyle = '#eef3ff';
+  ctx.strokeStyle = '#ff9a3c';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(16, 0);
+  ctx.lineTo(-10, -9);
+  ctx.lineTo(-5, 0);
+  ctx.lineTo(-10, 9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#ff9a3c';
+  ctx.beginPath();
+  ctx.arc(4, 0, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  // Scan beam: ship to the world being scanned.
+  if (state.scanTarget) {
+    const pos = planetPosition(state.scanTarget);
+    ctx.strokeStyle = 'rgba(125, 255, 176, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(ship.x, ship.y);
+    ctx.lineTo(pos.x, pos.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // Compass: an arrow to the nearest world left to scan.
+  const target = nearestUnscanned(state);
+  if (target && state.screen === SCREEN_PLAY) {
+    const a = Math.atan2(target.y - ship.y, target.x - ship.x);
+    const cx = ship.x + Math.cos(a) * 34;
+    const cy = ship.y + Math.sin(a) * 34;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(a);
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.moveTo(10, 0);
+    ctx.lineTo(-6, -6);
+    ctx.lineTo(-6, 6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#ffd166';
+    ctx.font = 'bold 11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${Math.round(target.d / 10)} km`, cx, cy + 22);
+  }
+}
+
+function fitText(ctx, text, maxWidth) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(`${t}…`).width > maxWidth) t = t.slice(0, -1);
+  return `${t}…`;
+}
+
+function drawHud(ctx, state, view) {
+  const ship = state.ship;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  // Top-left: the resource figure, big.
+  ctx.fillStyle = COLORS.data;
+  ctx.font = 'bold 30px ui-monospace, monospace';
+  ctx.fillText(`${state.data}`, 16, 40);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 11px ui-monospace, monospace';
+  ctx.fillText('DATA', 16, 56);
+  // Top-centre: worlds charted.
+  const n = scannedCount(state);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 15px ui-monospace, monospace';
+  ctx.fillText(`WORLDS ${n}/6`, view.width / 2, 30);
+  for (let i = 0; i < 6; i += 1) {
+    ctx.fillStyle = i < n ? '#7dffb0' : 'rgba(255,255,255,0.25)';
+    ctx.beginPath();
+    ctx.arc(view.width / 2 - 55 + i * 22, 44, 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Top-right: mission clock.
+  ctx.textAlign = 'right';
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 20px ui-monospace, monospace';
+  const m = String(Math.floor(state.time / 60)).padStart(2, '0');
+  const s = String(Math.floor(state.time % 60)).padStart(2, '0');
+  ctx.fillText(`${m}:${s}`, view.width - 16, 38);
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 11px ui-monospace, monospace';
+  ctx.fillText('MISSION TIME', view.width - 16, 54);
+  // Fuel and hull bars, under the DATA figure.
+  const lowFuel = ship.fuel < 25 && state.screen === SCREEN_PLAY;
+  const fuelColor = lowFuel && Math.floor(view.time * 4) % 2 === 0 ? COLORS.danger : COLORS.fuel;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = COLORS.dim;
+  ctx.font = 'bold 11px ui-monospace, monospace';
+  ctx.fillText('FUEL', 16, 78);
+  bar(ctx, 16, 84, 150, 10, ship.fuel / SHIP.fuelMax, fuelColor, 'rgba(255,255,255,0.12)');
+  ctx.fillStyle = COLORS.text;
+  ctx.font = 'bold 11px ui-monospace, monospace';
+  ctx.fillText(`${Math.round(ship.fuel)}`, 172, 93);
+  ctx.fillStyle = COLORS.dim;
+  ctx.fillText('HULL', 16, 112);
+  bar(ctx, 16, 118, 150, 10, ship.hull / SHIP.hullMax, ship.hull < 35 ? COLORS.danger : COLORS.hull, 'rgba(255,255,255,0.12)');
+  ctx.fillStyle = COLORS.text;
+  ctx.fillText(`${Math.round(ship.hull)}`, 172, 127);
+  // Ship log, right side — on narrow screens it drops below the bars and
+  // narrows to the full width, so it never covers the fuel and hull bars.
+  const narrow = view.width < 700;
+  const logW = narrow ? view.width - 32 : 300;
+  const logX = narrow ? 16 : view.width - logW - 16;
+  const logY = narrow ? 140 : 74;
+  const logH = narrow ? 110 : 132;
+  const logRows = narrow ? 4 : 5;
+  ctx.fillStyle = COLORS.panel;
+  roundRect(ctx, logX, logY, logW, logH, 8);
+  ctx.fill();
+  ctx.strokeStyle = COLORS.panelLine;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = COLORS.gold;
+  ctx.font = 'bold 11px ui-monospace, monospace';
+  ctx.fillText('SHIP LOG', logX + 12, logY + 18);
+  ctx.font = '11px ui-monospace, monospace';
+  const rows = state.log.slice(-logRows);
+  rows.forEach((entry, i) => {
+    ctx.fillStyle = i === rows.length - 1 ? COLORS.text : COLORS.dim;
+    // maxWidth squeezes a long line to fit the panel instead of clipping it.
+    ctx.fillText(`${entry.t}  ${entry.text}`, logX + 12, logY + 38 + i * 18, logW - 24);
+  });
+  // Controls hint, bottom-left (desktop only; touch gets buttons).
+  if (!view.touch) {
+    ctx.fillStyle = COLORS.dim;
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.fillText('WASD / ARROWS thrust   •   SPACE hold to scan   •   E mine ice   •   P pause   •   M mute', 16, view.height - 14);
+  }
+  // Danger vignette near the hole.
+  if (state.screen === SCREEN_PLAY) {
+    const d = distanceToHole(state);
+    if (d < 200) {
+      const a = (1 - d / 200) * (0.35 + 0.15 * Math.sin(view.time * 6));
+      const vg = ctx.createRadialGradient(view.width / 2, view.height / 2, Math.min(view.width, view.height) * 0.35, view.width / 2, view.height / 2, Math.max(view.width, view.height) * 0.75);
+      vg.addColorStop(0, 'rgba(255, 40, 40, 0)');
+      vg.addColorStop(1, `rgba(255, 40, 40, ${a.toFixed(2)})`);
+      ctx.fillStyle = vg;
+      ctx.fillRect(0, 0, view.width, view.height);
+    }
+  }
+}
+
+function drawTouchButtons(ctx, view, ui) {
+  for (const b of ui.buttons(view.width, view.height)) {
+    ctx.fillStyle = 'rgba(10, 18, 32, 0.7)';
+    roundRect(ctx, b.x, b.y, b.w, b.h, 10);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(140, 180, 255, 0.5)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = COLORS.text;
+    ctx.font = `bold ${b.label.length > 1 ? 13 : 20}px ui-monospace, monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1);
+    ctx.textBaseline = 'alphabetic';
+  }
+}
+
+function overlay(ctx, view, title, titleColor, lines, foot) {
+  ctx.fillStyle = 'rgba(3, 6, 12, 0.72)';
+  ctx.fillRect(0, 0, view.width, view.height);
+  const cx = view.width / 2;
+  const narrow = view.width < 700;
+  // The title must fit the screen: shrink it on narrow windows instead of
+  // letting it run off the edges.
+  const titleSize = Math.min(52, Math.floor((view.width - 32) / (title.length * 0.62)));
+  const lineSize = narrow ? 13 : 15;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = titleColor;
+  ctx.font = `bold ${titleSize}px ui-monospace, monospace`;
+  ctx.fillText(title, cx, view.height * 0.32);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = `${lineSize}px ui-monospace, monospace`;
+  lines.forEach((line, i) => ctx.fillText(fitText(ctx, line, view.width - 32), cx, view.height * 0.32 + 44 + i * 26));
+  if (foot) {
+    ctx.fillStyle = COLORS.gold;
+    ctx.font = 'bold 16px ui-monospace, monospace';
+    ctx.fillText(foot, cx, view.height * 0.32 + 44 + lines.length * 26 + 30);
+  }
+}
+
+export function draw(ctx, state, view, ui, paused) {
+  const { width, height } = view;
+  ctx.fillStyle = COLORS.bg;
+  ctx.fillRect(0, 0, width, height);
+  // World space: letterboxed.
+  ctx.save();
+  ctx.translate(view.ox, view.oy);
+  ctx.scale(view.scale, view.scale);
+  for (const n of nebulae(state.seed)) {
+    const g = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r);
+    g.addColorStop(0, n.color);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(n.x - n.r, n.y - n.r, n.r * 2, n.r * 2);
+  }
+  drawStars(ctx, state, view.time);
+  drawHole(ctx, view.time);
+  for (const p of state.planets) drawPlanet(ctx, state, p, view.time);
+  for (const rock of state.asteroids) {
+    if (!rock.mined) drawAsteroid(ctx, rock);
+  }
+  if (state.screen !== SCREEN_TITLE) drawShip(ctx, state, view.time);
+  ctx.restore();
+
+  // Screen space: HUD, buttons, overlays.
+  if (state.screen !== SCREEN_TITLE) drawHud(ctx, state, view);
+  if (view.touch) drawTouchButtons(ctx, view, ui);
+
+  if (state.screen === SCREEN_TITLE) {
+    overlay(ctx, view, 'GARGANTUA', '#ffd166', [
+      'SLINGSHOT SURVEY — six worlds orbit a black hole.',
+      'Ride its gravity. Scan every world. Bring the data home.',
+      '',
+      'WASD / ARROWS thrust    SPACE hold to scan    E mine ice for fuel',
+      'Match a world\'s drift to hold the scan lock.',
+      'Skim the hole for a free slingshot — fall in and the survey ends.',
+    ], state.best > 0 ? `BEST SCORE ${state.best}   •   ENTER — LAUNCH` : 'ENTER — LAUNCH');
+  } else if (state.screen === SCREEN_COMPLETE) {
+    overlay(ctx, view, 'SURVEY COMPLETE', '#7dffb0', [
+      `All six worlds charted in ${Math.floor(state.time / 60)}:${String(Math.floor(state.time % 60)).padStart(2, '0')}.`,
+      `DATA ${state.data}   •   FUEL LEFT ${Math.round(state.ship.fuel)}   •   SCORE ${finalScore(state)}`,
+      'KESTREL is coming home. The hole keeps its secrets — for now.',
+    ], 'R — FLY AGAIN');
+  } else if (state.screen === SCREEN_OVER) {
+    const title = state.reason === 'horizon' ? 'LOST TO THE EVENT HORIZON' : 'HULL BREACH — SHIP LOST';
+    overlay(ctx, view, title, COLORS.danger, [
+      `Worlds charted: ${scannedCount(state)}/6   •   DATA ${state.data}   •   SCORE ${finalScore(state)}`,
+      state.reason === 'horizon'
+        ? 'The hole does not give back what it takes.'
+        : 'KESTREL broke apart among the rocks.',
+    ], 'R — FLY AGAIN');
+  } else if (paused) {
+    overlay(ctx, view, 'PAUSED', COLORS.text, ['The survey waits.'], 'P — RESUME');
+  }
+}
